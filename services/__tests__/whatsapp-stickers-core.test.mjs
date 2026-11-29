@@ -220,6 +220,26 @@ test('downloadPack: redirect to another host is download_failed', async () => {
   );
 });
 
+test('downloadPack: empty response.url fails closed', async () => {
+  const sticker = 'https://3ook.com/sticker-packs/q-agent/01.webp';
+  await downloadRejects(downloadPack(BASE, fakeFetch(packFiles(), { urls: { [sticker]: '' } })), 'download_failed');
+  await downloadRejects(downloadPack(BASE, fakeFetch(packFiles(), { urls: { [BASE]: '' } })), 'download_failed');
+});
+
+test('downloadPack: limits are inclusive at the boundary', async () => {
+  const exact = staticWebP(512, 100 * KB - 25);
+  assert.equal(exact.length, 100 * KB);
+  await downloadPack(BASE, fakeFetch(packFiles({ stickerBytes: () => exact })));
+  await downloadPack(
+    BASE,
+    fakeFetch(packFiles({ animated: true, stickerBytes: () => animatedWebP({ frames: [8, 9992] }) })),
+  );
+  await downloadRejects(
+    downloadPack(BASE, fakeFetch(packFiles({ stickerBytes: () => staticWebP(512, 100 * KB - 24) }))),
+    'invalid_pack',
+  );
+});
+
 test('downloadPack: oversized files are invalid_pack', async () => {
   const big = packFiles({ stickerBytes: () => staticWebP(512, 100 * KB) });
   await downloadRejects(downloadPack(BASE, fakeFetch(big)), 'invalid_pack');

@@ -316,8 +316,8 @@ async function fetchBytes(
     if (outerSignal?.aborted) controller.abort();
     const response = await fetchFn(url, { signal: controller.signal });
     if (!response.ok) throw new StickerPackError('download_failed', `HTTP ${response.status}`);
-    // Some runtimes leave url empty; the requested url is already validated.
-    if (response.url && !isAllowedStickerURL(response.url)) {
+    // An empty url means the final host is unknown, so fail closed.
+    if (!isAllowedStickerURL(response.url)) {
       throw new StickerPackError('download_failed', 'redirected to a disallowed URL');
     }
     return await readBounded(response, maxBytes);
