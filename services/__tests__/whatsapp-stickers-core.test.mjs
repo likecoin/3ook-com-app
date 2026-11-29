@@ -21,17 +21,23 @@ const riff = (chunks) => {
   return [...ascii('RIFF'), ...le(body.length, 4), ...body];
 };
 
-function staticWebP(size = 512, padding = 0) {
-  const bits = (size - 1) | ((size - 1) << 14);
-  const data = [0x2f, ...le(bits, 4), ...new Array(padding).fill(0)];
-  return new Uint8Array(riff([chunk('VP8L', data)]));
-}
+const vp8l = (size, dataLength) => (
+  chunk('VP8L', [0x2f, ...le((size - 1) | ((size - 1) << 14), 4), ...new Array(dataLength).fill(0)])
+);
+const vp8 = (size, dataLength) => (
+  chunk('VP8 ', [0, 0, 0, 0x9d, 0x01, 0x2a, ...le(size, 2), ...le(size, 2), ...new Array(dataLength).fill(0)])
+);
+const vp8x = (size, flags) => chunk('VP8X', [flags, 0, 0, 0, ...le(size - 1, 3), ...le(size - 1, 3)]);
+const anmf = (size, duration, image) => (
+  chunk('ANMF', [...le(0, 3), ...le(0, 3), ...le(size - 1, 3), ...le(size - 1, 3), ...le(duration, 3), 0, ...image])
+);
+const webp = (...chunks) => new Uint8Array(riff(chunks));
+
+const staticWebP = (size = 512, dataLength = 8) => webp(vp8l(size, dataLength));
 
 function animatedWebP({ size = 512, frames = [100, 100], padding = 0 } = {}) {
-  const vp8x = [0x02, 0, 0, 0, ...le(size - 1, 3), ...le(size - 1, 3)];
-  const anmf = frames.map((d) => chunk('ANMF', [...le(0, 3), ...le(0, 3), ...le(size - 1, 3), ...le(size - 1, 3), ...le(d, 3), 0]));
   const pad = padding ? [chunk('JUNK', new Array(padding).fill(0))] : [];
-  return new Uint8Array(riff([chunk('VP8X', vp8x), ...anmf, ...pad]));
+  return webp(vp8x(size, 0x02), ...frames.map((d) => anmf(size, d, vp8l(size, 8))), ...pad);
 }
 
 function png(width = 96, height = 96, padding = 0) {
@@ -40,6 +46,7 @@ function png(width = 96, height = 96, padding = 0) {
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
     ...be(13), ...ascii('IHDR'), ...be(width), ...be(height), 8, 6, 0, 0, 0, 0, 0, 0, 0,
     ...(padding ? [...be(padding), ...ascii('tEXt'), ...new Array(padding).fill(0), 0, 0, 0, 0] : []),
+    ...be(4), ...ascii('IDAT'), 1, 2, 3, 4, 0, 0, 0, 0,
     ...be(0), ...ascii('IEND'), 0xae, 0x42, 0x60, 0x82,
   ]);
 }
@@ -146,8 +153,47 @@ test('inspectWebP bounds chunks by the RIFF size', () => {
   short[4] -= 4;
   assert.equal(inspectWebP(short), null);
   // Some encoders leave out the pad byte of a final odd chunk.
-  const odd = [...ascii('WEBP'), ...ascii('VP8L'), ...le(5, 4), 0x2f, ...le(511 | (511 << 14), 4)];
+  const odd = [...ascii('WEBP'), ...ascii('VP8L'), ...le(7, 4), 0x2f, ...le(511 | (511 << 14), 4), 1, 2];
   assert.equal(inspectWebP(new Uint8Array([...ascii('RIFF'), ...le(odd.length, 4), ...odd])).width, 512);
+});
+
+test('inspectWebP accepts extended and lossy images that carry data', () => {
+  const still = { width: 512, height: 512, animated: false, durationMs: 0, minFrameMs: 0 };
+  const alpha = chunk('ALPH', [0, 1, 2, 3]);
+  assert.deepEqual(inspectWebP(webp(vp8(512, 8))), still);
+  assert.deepEqual(inspectWebP(webp(vp8x(512, 0x10), vp8l(512, 8))), still);
+  assert.deepEqual(inspectWebP(webp(vp8x(512, 0x10), alpha, vp8(512, 8))), still);
+  assert.equal(inspectWebP(webp(vp8x(512, 0x12), anmf(512, 80, [...alpha, ...vp8(512, 8)]))).durationMs, 80);
+});
+
+test('inspectWebP rejects images without encoded data', () => {
+  const alpha = chunk('ALPH', [0, 1, 2, 3]);
+  const good = anmf(512, 100, vp8l(512, 8));
+  const bad = {
+    'VP8X alone': webp(vp8x(512, 0)),
+    'VP8X with alpha only': webp(vp8x(512, 0x10), alpha),
+    'VP8X and empty VP8L': webp(vp8x(512, 0), chunk('VP8L', [])),
+    'VP8X and bad VP8 header': webp(vp8x(512, 0), chunk('VP8 ', new Array(30).fill(0))),
+    'header-only VP8L': webp(vp8l(512, 0)),
+    'header-only VP8': webp(vp8(512, 0)),
+    'static with only frames': webp(vp8x(512, 0), good),
+    'animated without frames': webp(vp8x(512, 0x02), vp8l(512, 8)),
+    'frame without image': webp(vp8x(512, 0x02), good, anmf(512, 100, [])),
+    'frame with alpha only': webp(vp8x(512, 0x02), good, anmf(512, 100, alpha)),
+    'frame with header-only image': webp(vp8x(512, 0x02), anmf(512, 100, vp8l(512, 0)), good),
+    'frame with bad image': webp(vp8x(512, 0x02), anmf(512, 100, chunk('VP8L', new Array(20).fill(0)))),
+    'frame image running past the frame': webp(vp8x(512, 0x02), anmf(512, 100, vp8l(512, 8).slice(0, -4)), good),
+  };
+  for (const [name, bytes] of Object.entries(bad)) assert.equal(inspectWebP(bytes), null, name);
+});
+
+test('inspectPNG requires image data', () => {
+  const bytes = png();
+  const idat = bytes.length - 12 - 16;
+  const without = [...bytes.slice(0, idat), ...bytes.slice(-12)];
+  assert.equal(inspectPNG(new Uint8Array(without)), null);
+  const empty = [...bytes.slice(0, idat), 0, 0, 0, 0, ...ascii('IDAT'), 0, 0, 0, 0, ...bytes.slice(-12)];
+  assert.equal(inspectPNG(new Uint8Array(empty)), null);
 });
 
 test('inspectPNG rejects every truncation', () => {

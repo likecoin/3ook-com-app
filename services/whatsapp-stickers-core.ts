@@ -209,60 +209,77 @@ export interface WebPInfo {
   minFrameMs: number;
 }
 
-export function inspectWebP(bytes: Uint8Array): WebPInfo | null {
-  if (bytes.length < 20 || tag(bytes, 0) !== 'RIFF' || tag(bytes, 8) !== 'WEBP') return null;
-  let width = 0;
-  let height = 0;
-  let animated = false;
-  let haveSize = false;
-  let durationMs = 0;
-  let minFrameMs = Infinity;
-  let frames = 0;
+interface RIFFChunk {
+  type: string;
+  data: number;
+  size: number;
+}
 
-  const end = u32(bytes, 4) + 8;
-  if (end > bytes.length) return null;
-  let offset = 12;
+function readChunks(bytes: Uint8Array, start: number, end: number): RIFFChunk[] | null {
+  const chunks: RIFFChunk[] = [];
+  let offset = start;
   while (offset < end) {
     if (offset + 8 > end) return null;
-    const type = tag(bytes, offset);
     const size = u32(bytes, offset + 4);
     const data = offset + 8;
     if (data + size > end) return null;
-    if (type === 'VP8X') {
-      if (size < 10) return null;
-      animated = (bytes[data] & 0x02) !== 0;
-      width = u24(bytes, data + 4) + 1;
-      height = u24(bytes, data + 7) + 1;
-      haveSize = true;
-    } else if (type === 'ANMF') {
-      if (size < 16) return null;
-      const d = u24(bytes, data + 12);
-      durationMs += d;
-      minFrameMs = Math.min(minFrameMs, d);
-      frames++;
-    } else if (!haveSize && type === 'VP8L') {
-      if (size < 5 || bytes[data] !== 0x2f) return null;
-      const bits = u32(bytes, data + 1);
-      width = (bits & 0x3fff) + 1;
-      height = ((bits >>> 14) & 0x3fff) + 1;
-      haveSize = true;
-    } else if (!haveSize && type === 'VP8 ') {
-      if (size < 10 || bytes[data + 3] !== 0x9d || bytes[data + 4] !== 0x01 || bytes[data + 5] !== 0x2a) {
-        return null;
-      }
-      width = (bytes[data + 6] | (bytes[data + 7] << 8)) & 0x3fff;
-      height = (bytes[data + 8] | (bytes[data + 9] << 8)) & 0x3fff;
-      haveSize = true;
-    }
+    chunks.push({ type: tag(bytes, offset), data, size });
     offset = data + size + (size & 1);
   }
+  return chunks;
+}
 
-  if (!haveSize) return null;
-  if (animated) {
-    if (frames === 0) return null;
-    return { width, height, animated: true, durationMs, minFrameMs };
+// Size of the first encoded image, or null when there is none or it has no data after its header.
+function inspectEncodedImage(bytes: Uint8Array, chunks: RIFFChunk[]): { width: number; height: number } | null {
+  const image = chunks.find((c) => c.type === 'VP8L' || c.type === 'VP8 ');
+  if (!image) return null;
+  const { type, data, size } = image;
+  if (type === 'VP8L') {
+    if (size <= 5 || bytes[data] !== 0x2f) return null;
+    const bits = u32(bytes, data + 1);
+    return { width: (bits & 0x3fff) + 1, height: ((bits >>> 14) & 0x3fff) + 1 };
   }
-  return { width, height, animated: false, durationMs: 0, minFrameMs: 0 };
+  if (size <= 10 || bytes[data + 3] !== 0x9d || bytes[data + 4] !== 0x01 || bytes[data + 5] !== 0x2a) {
+    return null;
+  }
+  return {
+    width: (bytes[data + 6] | (bytes[data + 7] << 8)) & 0x3fff,
+    height: (bytes[data + 8] | (bytes[data + 9] << 8)) & 0x3fff,
+  };
+}
+
+export function inspectWebP(bytes: Uint8Array): WebPInfo | null {
+  if (bytes.length < 20 || tag(bytes, 0) !== 'RIFF' || tag(bytes, 8) !== 'WEBP') return null;
+  const end = u32(bytes, 4) + 8;
+  if (end > bytes.length) return null;
+  const chunks = readChunks(bytes, 12, end);
+  if (!chunks) return null;
+
+  const extended = chunks.find((c) => c.type === 'VP8X');
+  if (extended && extended.size < 10) return null;
+  const canvas = extended && {
+    width: u24(bytes, extended.data + 4) + 1,
+    height: u24(bytes, extended.data + 7) + 1,
+  };
+
+  if (!extended || !canvas || (bytes[extended.data] & 0x02) === 0) {
+    const image = inspectEncodedImage(bytes, chunks);
+    return image && { ...(canvas ?? image), animated: false, durationMs: 0, minFrameMs: 0 };
+  }
+
+  const frames = chunks.filter((c) => c.type === 'ANMF');
+  if (frames.length === 0) return null;
+  let durationMs = 0;
+  let minFrameMs = Infinity;
+  for (const { data, size } of frames) {
+    if (size < 16) return null;
+    const frameChunks = readChunks(bytes, data + 16, data + size);
+    if (!frameChunks || !inspectEncodedImage(bytes, frameChunks)) return null;
+    const frameMs = u24(bytes, data + 12);
+    durationMs += frameMs;
+    minFrameMs = Math.min(minFrameMs, frameMs);
+  }
+  return { ...canvas, animated: true, durationMs, minFrameMs };
 }
 
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
@@ -273,10 +290,14 @@ export function inspectPNG(bytes: Uint8Array): { width: number; height: number }
   const be32 = (o: number) => ((bytes[o] << 24) | (bytes[o + 1] << 16) | (bytes[o + 2] << 8) | bytes[o + 3]) >>> 0;
   // Each chunk is a length, a type, the data and a CRC; a whole file ends at IEND.
   let offset = PNG_SIGNATURE.length;
+  let hasImageData = false;
   while (offset + 12 <= bytes.length) {
-    const next = offset + 12 + be32(offset);
+    const length = be32(offset);
+    const type = tag(bytes, offset + 4);
+    const next = offset + 12 + length;
     if (next > bytes.length) return null;
-    if (tag(bytes, offset + 4) === 'IEND') return { width: be32(16), height: be32(20) };
+    if (type === 'IEND') return hasImageData ? { width: be32(16), height: be32(20) } : null;
+    if (type === 'IDAT' && length > 0) hasImageData = true;
     offset = next;
   }
   return null;
