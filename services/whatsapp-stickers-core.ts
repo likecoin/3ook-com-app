@@ -229,9 +229,11 @@ function readChunks(bytes: Uint8Array, start: number, end: number): RIFFChunk[] 
   return chunks;
 }
 
+const isEncodedImage = (c: RIFFChunk) => c.type === 'VP8L' || c.type === 'VP8 ';
+
 // Size of the first encoded image, or null when there is none or it has no data after its header.
 function inspectEncodedImage(bytes: Uint8Array, chunks: RIFFChunk[]): { width: number; height: number } | null {
-  const image = chunks.find((c) => c.type === 'VP8L' || c.type === 'VP8 ');
+  const image = chunks.find(isEncodedImage);
   if (!image) return null;
   const { type, data, size } = image;
   if (type === 'VP8L') {
@@ -255,8 +257,11 @@ export function inspectWebP(bytes: Uint8Array): WebPInfo | null {
   const chunks = readChunks(bytes, 12, end);
   if (!chunks) return null;
 
-  const extended = chunks.find((c) => c.type === 'VP8X');
-  if (extended && extended.size < 10) return null;
+  // VP8X comes first in an extended file; a simple file starts with its only image.
+  const [first, ...rest] = chunks;
+  if (!first || rest.some((c) => c.type === 'VP8X')) return null;
+  const extended = first.type === 'VP8X' ? first : undefined;
+  if (extended ? extended.size < 10 : !isEncodedImage(first)) return null;
   const canvas = extended && {
     width: u24(bytes, extended.data + 4) + 1,
     height: u24(bytes, extended.data + 7) + 1,
@@ -269,8 +274,11 @@ export function inspectWebP(bytes: Uint8Array): WebPInfo | null {
     return { ...image, animated: false, durationMs: 0, minFrameMs: 0 };
   }
 
-  const frames = chunks.filter((c) => c.type === 'ANMF');
-  if (frames.length === 0) return null;
+  // An animation keeps every image inside its frames, and declares ANIM before the first one.
+  if (rest.some(isEncodedImage)) return null;
+  const firstFrame = rest.findIndex((c) => c.type === 'ANMF');
+  if (!rest.some((c, i) => c.type === 'ANIM' && c.size >= 6 && i < firstFrame)) return null;
+  const frames = rest.filter((c) => c.type === 'ANMF');
   let durationMs = 0;
   let minFrameMs = Infinity;
   for (const { data, size } of frames) {

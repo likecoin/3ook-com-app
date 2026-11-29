@@ -31,13 +31,14 @@ const vp8x = (size, flags) => chunk('VP8X', [flags, 0, 0, 0, ...le(size - 1, 3),
 const anmf = (size, duration, image, { x = 0, y = 0, height = size } = {}) => chunk('ANMF', [
   ...le(x / 2, 3), ...le(y / 2, 3), ...le(size - 1, 3), ...le(height - 1, 3), ...le(duration, 3), 0, ...image,
 ]);
+const anim = chunk('ANIM', [0, 0, 0, 0, 0, 0]);
 const webp = (...chunks) => new Uint8Array(riff(chunks));
 
 const staticWebP = (size = 512, dataLength = 8) => webp(vp8l(size, dataLength));
 
 function animatedWebP({ size = 512, frames = [100, 100], padding = 0 } = {}) {
   const pad = padding ? [chunk('JUNK', new Array(padding).fill(0))] : [];
-  return webp(vp8x(size, 0x02), ...frames.map((d) => anmf(size, d, vp8l(size, 8))), ...pad);
+  return webp(vp8x(size, 0x02), anim, ...frames.map((d) => anmf(size, d, vp8l(size, 8))), ...pad);
 }
 
 function png(width = 96, height = 96, padding = 0) {
@@ -163,7 +164,7 @@ test('inspectWebP accepts extended and lossy images that carry data', () => {
   assert.deepEqual(inspectWebP(webp(vp8(512, 8))), still);
   assert.deepEqual(inspectWebP(webp(vp8x(512, 0x10), vp8l(512, 8))), still);
   assert.deepEqual(inspectWebP(webp(vp8x(512, 0x10), alpha, vp8(512, 8))), still);
-  assert.equal(inspectWebP(webp(vp8x(512, 0x12), anmf(512, 80, [...alpha, ...vp8(512, 8)]))).durationMs, 80);
+  assert.equal(inspectWebP(webp(vp8x(512, 0x12), anim, anmf(512, 80, [...alpha, ...vp8(512, 8)]))).durationMs, 80);
 });
 
 test('inspectWebP rejects images without encoded data', () => {
@@ -177,12 +178,12 @@ test('inspectWebP rejects images without encoded data', () => {
     'header-only VP8L': webp(vp8l(512, 0)),
     'header-only VP8': webp(vp8(512, 0)),
     'static with only frames': webp(vp8x(512, 0), good),
-    'animated without frames': webp(vp8x(512, 0x02), vp8l(512, 8)),
-    'frame without image': webp(vp8x(512, 0x02), good, anmf(512, 100, [])),
-    'frame with alpha only': webp(vp8x(512, 0x02), good, anmf(512, 100, alpha)),
-    'frame with header-only image': webp(vp8x(512, 0x02), anmf(512, 100, vp8l(512, 0)), good),
-    'frame with bad image': webp(vp8x(512, 0x02), anmf(512, 100, chunk('VP8L', new Array(20).fill(0)))),
-    'frame image running past the frame': webp(vp8x(512, 0x02), anmf(512, 100, vp8l(512, 8).slice(0, -4)), good),
+    'animated without frames': webp(vp8x(512, 0x02), anim, vp8l(512, 8)),
+    'frame without image': webp(vp8x(512, 0x02), anim, good, anmf(512, 100, [])),
+    'frame with alpha only': webp(vp8x(512, 0x02), anim, good, anmf(512, 100, alpha)),
+    'frame with header-only image': webp(vp8x(512, 0x02), anim, anmf(512, 100, vp8l(512, 0)), good),
+    'frame with bad image': webp(vp8x(512, 0x02), anim, anmf(512, 100, chunk('VP8L', new Array(20).fill(0)))),
+    'frame image running past the frame': webp(vp8x(512, 0x02), anim, anmf(512, 100, vp8l(512, 8).slice(0, -4)), good),
   };
   for (const [name, bytes] of Object.entries(bad)) assert.equal(inspectWebP(bytes), null, name);
 });
@@ -200,7 +201,7 @@ test('inspectWebP accepts partial frames inside the canvas', () => {
     anmf(2, 100, vp8l(2, 8), { x: 510 }),
     anmf(2, 100, vp8l(2, 8), { y: 510 }),
   ];
-  assert.deepEqual(inspectWebP(webp(vp8x(512, 0x02), ...frames)), {
+  assert.deepEqual(inspectWebP(webp(vp8x(512, 0x02), anim, ...frames)), {
     width: 512, height: 512, animated: true, durationMs: 400, minFrameMs: 100,
   });
 });
@@ -216,8 +217,36 @@ test('inspectWebP rejects frames that disagree with their image or leave the can
   };
   const good = anmf(512, 100, vp8l(512, 8));
   for (const [name, frame] of Object.entries(bad)) {
-    assert.equal(inspectWebP(webp(vp8x(512, 0x02), good, frame)), null, name);
+    assert.equal(inspectWebP(webp(vp8x(512, 0x02), anim, good, frame)), null, name);
   }
+});
+
+test('inspectWebP requires a complete ANIM chunk before the first frame', () => {
+  const header = vp8x(512, 0x02);
+  const frame = anmf(512, 100, vp8l(512, 8));
+  assert.ok(inspectWebP(webp(header, anim, frame)));
+  assert.ok(inspectWebP(webp(header, chunk('ICCP', [1, 2]), anim, frame, chunk('EXIF', [1, 2]), chunk('XMP ', [1]))));
+  const bad = {
+    missing: webp(header, frame, frame),
+    empty: webp(header, chunk('ANIM', []), frame),
+    short: webp(header, chunk('ANIM', [0, 0, 0, 0, 0]), frame),
+    'after the first frame': webp(header, frame, anim, frame),
+    'after all frames': webp(header, frame, anim),
+  };
+  for (const [name, bytes] of Object.entries(bad)) assert.equal(inspectWebP(bytes), null, name);
+});
+
+test('inspectWebP checks the chunk order of the container', () => {
+  const frame = anmf(512, 100, vp8l(512, 8));
+  const bad = {
+    'VP8X after ANIM': webp(anim, vp8x(512, 0x02), frame),
+    'VP8X after an image': webp(vp8l(512, 8), vp8x(512, 0)),
+    'frames without VP8X': webp(anim, frame),
+    'simple file not starting with its image': webp(chunk('JUNK', [1, 2]), vp8l(512, 8)),
+    'two VP8X chunks': webp(vp8x(512, 0), vp8x(512, 0), vp8l(512, 8)),
+    'animation with an image outside its frames': webp(vp8x(512, 0x02), anim, frame, vp8l(512, 8)),
+  };
+  for (const [name, bytes] of Object.entries(bad)) assert.equal(inspectWebP(bytes), null, name);
 });
 
 test('inspectPNG requires image data', () => {
