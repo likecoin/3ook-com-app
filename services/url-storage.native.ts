@@ -1,5 +1,6 @@
 import { File, Paths } from 'expo-file-system';
 
+import { rewriteAppSchemeURL } from './app-scheme';
 import { isBookstorePath, isExternalBrowserHost } from './external-hosts';
 
 const storageFile = new File(Paths.document, 'last-url.json');
@@ -59,8 +60,10 @@ export function saveLastURL(url: string): void {
 }
 
 export function resolveDeepLinkURL(url: string | null | undefined): string | null {
-  if (!url || !is3ookURL(url)) return null;
-  return ensureAppParam(url);
+  if (!url) return null;
+  const target = rewriteAppSchemeURL(url);
+  if (!is3ookURL(target)) return null;
+  return ensureAppParam(target);
 }
 
 export async function getInitialURL(): Promise<string> {
