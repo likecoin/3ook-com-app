@@ -39,7 +39,8 @@ function png(width = 96, height = 96, padding = 0) {
   return new Uint8Array([
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
     ...be(13), ...ascii('IHDR'), ...be(width), ...be(height), 8, 6, 0, 0, 0, 0, 0, 0, 0,
-    ...new Array(padding).fill(0),
+    ...(padding ? [...be(padding), ...ascii('tEXt'), ...new Array(padding).fill(0), 0, 0, 0, 0] : []),
+    ...be(0), ...ascii('IEND'), 0xae, 0x42, 0x60, 0x82,
   ]);
 }
 
@@ -128,6 +129,32 @@ test('inspectPNG', () => {
 });
 
 const KB = 1024;
+
+test('inspectWebP rejects every truncation', () => {
+  for (const bytes of [staticWebP(512, 101), animatedWebP({ frames: [100, 40] })]) {
+    assert.ok(inspectWebP(bytes));
+    for (let n = 0; n < bytes.length; n++) assert.equal(inspectWebP(bytes.slice(0, n)), null, `${n}`);
+  }
+});
+
+test('inspectWebP bounds chunks by the RIFF size', () => {
+  const bytes = animatedWebP();
+  // Bytes after the RIFF container are not part of the image.
+  assert.ok(inspectWebP(new Uint8Array([...bytes, 1, 2, 3])));
+  // A container that ends inside its last chunk.
+  const short = bytes.slice();
+  short[4] -= 4;
+  assert.equal(inspectWebP(short), null);
+  // Some encoders leave out the pad byte of a final odd chunk.
+  const odd = [...ascii('WEBP'), ...ascii('VP8L'), ...le(5, 4), 0x2f, ...le(511 | (511 << 14), 4)];
+  assert.equal(inspectWebP(new Uint8Array([...ascii('RIFF'), ...le(odd.length, 4), ...odd])).width, 512);
+});
+
+test('inspectPNG rejects every truncation', () => {
+  const bytes = png(96, 96, 30);
+  assert.deepEqual(inspectPNG(bytes), { width: 96, height: 96 });
+  for (let n = 0; n < bytes.length; n++) assert.equal(inspectPNG(bytes.slice(0, n)), null, `${n}`);
+});
 
 function fakeFetch(files, { urls = {}, bodies = 'arrayBuffer' } = {}) {
   const calls = [];
@@ -352,6 +379,48 @@ test('downloadPack: a body shorter than content-length is download_failed', asyn
   await downloadRejects(downloadPack(BASE, withHeaders({})), 'download_failed');
   // Content-Length counts compressed bytes here, so it says nothing about the body read.
   await downloadRejects(downloadPack(BASE, withHeaders({ 'content-encoding': 'gzip' })), 'invalid_pack');
+});
+
+test('downloadPack: a complete encoded body may be shorter than Content-Length', async () => {
+  const inner = fakeFetch(packFiles());
+  const result = await downloadPack(BASE, async (url, init) => {
+    const response = await inner(url, init);
+    const headers = { 'content-length': '2048', 'content-encoding': 'gzip' };
+    return { ...response, headers: { get: (n) => headers[n] ?? null } };
+  });
+  assert.equal(result.stickers.length, 3);
+});
+
+test('downloadPack: the first real error is reported, not a sibling abort', async () => {
+  const files = packFiles();
+  delete files['https://3ook.com/sticker-packs/q-agent/02.webp'];
+  const inner = fakeFetch(files);
+  // The tray is worker 0 and hangs until aborted, so it fails second but sits first in the list.
+  const fn = (url, init) => (
+    url.endsWith('tray.png')
+      ? new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(new Error('Canceled'))))
+      : inner(url, init)
+  );
+  await assert.rejects(downloadPack(BASE, fn), { code: 'download_failed', message: 'HTTP 404' });
+});
+
+test('downloadPack: a timeout says so', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const promise = downloadPack(BASE, (url, init) => new Promise((_, reject) => {
+    init.signal.addEventListener('abort', () => reject(new Error('Canceled')));
+  }));
+  t.mock.timers.tick(20_000);
+  await assert.rejects(promise, { code: 'download_failed', message: 'timed out after 20000 ms' });
+});
+
+test('downloadPack: reports the manifest before images are fetched', async () => {
+  const files = packFiles();
+  delete files['https://3ook.com/sticker-packs/q-agent/02.webp'];
+  const seen = [];
+  await downloadRejects(downloadPack(BASE, fakeFetch(files), (pack) => seen.push(pack.identifier)), 'download_failed');
+  assert.deepEqual(seen, ['q-agent']);
+  files[BASE] = '{}';
+  await downloadRejects(downloadPack(BASE, fakeFetch(files), () => assert.fail('not validated')), 'invalid_pack');
 });
 
 test('downloadPack: a network error is download_failed', async () => {

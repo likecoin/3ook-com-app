@@ -219,12 +219,15 @@ export function inspectWebP(bytes: Uint8Array): WebPInfo | null {
   let minFrameMs = Infinity;
   let frames = 0;
 
+  const end = u32(bytes, 4) + 8;
+  if (end > bytes.length) return null;
   let offset = 12;
-  while (offset + 8 <= bytes.length) {
+  while (offset < end) {
+    if (offset + 8 > end) return null;
     const type = tag(bytes, offset);
     const size = u32(bytes, offset + 4);
     const data = offset + 8;
-    if (data + size > bytes.length) return null;
+    if (data + size > end) return null;
     if (type === 'VP8X') {
       if (size < 10) return null;
       animated = (bytes[data] & 0x02) !== 0;
@@ -268,7 +271,15 @@ export function inspectPNG(bytes: Uint8Array): { width: number; height: number }
   if (bytes.length < 24 || !PNG_SIGNATURE.every((v, i) => bytes[i] === v)) return null;
   if (tag(bytes, 12) !== 'IHDR') return null;
   const be32 = (o: number) => ((bytes[o] << 24) | (bytes[o + 1] << 16) | (bytes[o + 2] << 8) | bytes[o + 3]) >>> 0;
-  return { width: be32(16), height: be32(20) };
+  // Each chunk is a length, a type, the data and a CRC; a whole file ends at IEND.
+  let offset = PNG_SIGNATURE.length;
+  while (offset + 12 <= bytes.length) {
+    const next = offset + 12 + be32(offset);
+    if (next > bytes.length) return null;
+    if (tag(bytes, offset + 4) === 'IEND') return { width: be32(16), height: be32(20) };
+    offset = next;
+  }
+  return null;
 }
 
 async function readBounded(response: FetchResponseLike, maxBytes: number): Promise<Uint8Array> {
@@ -321,7 +332,11 @@ async function fetchBytes(
   outerSignal?: AbortSignal,
 ): Promise<Uint8Array> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, TIMEOUT_MS);
   const onOuterAbort = () => controller.abort();
   outerSignal?.addEventListener('abort', onOuterAbort);
   // expo/fetch can leave a body read pending forever after an abort,
@@ -346,6 +361,7 @@ async function fetchBytes(
   } catch (error) {
     // Stops a body nobody will read, e.g. after a redirect to another host.
     controller.abort();
+    if (timedOut) throw new StickerPackError('download_failed', `timed out after ${TIMEOUT_MS} ms`);
     if (error instanceof StickerPackError) throw error;
     throw new StickerPackError('download_failed', error instanceof Error ? error.message : String(error));
   } finally {
@@ -366,7 +382,11 @@ function validateSticker(bytes: Uint8Array, animated: boolean, index: number): v
   }
 }
 
-export async function downloadPack(manifestUrl: string, fetchFn: FetchLike): Promise<DownloadedPack> {
+export async function downloadPack(
+  manifestUrl: string,
+  fetchFn: FetchLike,
+  onManifest?: (pack: ParsedStickerPack) => void,
+): Promise<DownloadedPack> {
   if (!isAllowedStickerURL(manifestUrl)) invalid('manifest URL is not allowed');
 
   const manifestBytes = await fetchBytes(manifestUrl, MANIFEST_MAX_BYTES, fetchFn);
@@ -377,6 +397,7 @@ export async function downloadPack(manifestUrl: string, fetchFn: FetchLike): Pro
     invalid('manifest is not valid JSON');
   }
   const pack = parseManifest(raw, manifestUrl);
+  onManifest?.(pack);
   const stickerMax = pack.animated ? ANIMATED_MAX_BYTES : STATIC_MAX_BYTES;
 
   const jobs = [
@@ -385,6 +406,8 @@ export async function downloadPack(manifestUrl: string, fetchFn: FetchLike): Pro
   ];
   const results: Uint8Array[] = new Array(jobs.length);
   const abort = new AbortController();
+  let failed = false;
+  let cause: unknown;
   let next = 0;
   const worker = async () => {
     while (next < jobs.length && !abort.signal.aborted) {
@@ -392,20 +415,15 @@ export async function downloadPack(manifestUrl: string, fetchFn: FetchLike): Pro
       try {
         results[i] = await fetchBytes(jobs[i].url, jobs[i].max, fetchFn, abort.signal);
       } catch (error) {
+        // Later failures may only be siblings stopped by this abort.
+        if (!failed) cause = error;
+        failed = true;
         abort.abort();
-        throw error;
       }
     }
   };
-  const settled = await Promise.allSettled(
-    Array.from({ length: Math.min(CONCURRENCY, jobs.length) }, worker),
-  );
-  const failures = settled.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
-  if (failures.length > 0) {
-    // Aborts of sibling workers surface as download_failed; prefer the first real cause.
-    const root = failures.find((f) => f.reason instanceof StickerPackError && f.reason.code === 'invalid_pack');
-    throw (root ?? failures[0]).reason;
-  }
+  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, jobs.length) }, worker));
+  if (failed) throw cause;
 
   const [tray, ...stickers] = results;
   const trayInfo = inspectPNG(tray);
@@ -448,7 +466,7 @@ export interface StickerPackResult {
 
 export interface AddPackDeps {
   isInstalled(): Promise<boolean>;
-  download(manifestUrl: string): Promise<DownloadedPack>;
+  download(manifestUrl: string, onManifest: (pack: ParsedStickerPack) => void): Promise<DownloadedPack>;
   /** Writes the files to disk for the native module to read. */
   stage(downloaded: DownloadedPack): Promise<NativeStickerPack>;
   send(pack: NativeStickerPack): Promise<SendStickerPackResult>;
@@ -487,8 +505,9 @@ export async function runAddPack(
       invalid('manifestUrl is missing or not allowed');
     }
     if (!(await deps.isInstalled())) throw new StickerPackError('whatsapp_not_installed');
-    const downloaded = await deps.download(manifestUrl);
-    packId = downloaded.pack.identifier;
+    const downloaded = await deps.download(manifestUrl, (pack) => {
+      packId = pack.identifier;
+    });
     result = { status: await deps.send(await deps.stage(downloaded)) };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

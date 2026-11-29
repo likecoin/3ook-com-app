@@ -40,7 +40,10 @@ function setup(overrides = {}) {
   };
   const deps = {
     isInstalled: step('isInstalled', () => true),
-    download: step('download', () => DOWNLOADED),
+    download: step('download', (url, onManifest) => {
+      onManifest(DOWNLOADED.pack);
+      return DOWNLOADED;
+    }),
     stage: step('stage', (d) => toNativeStickerPack(d, 'file:///cache/x/')),
     send: step('send', () => 'handedOff'),
     cleanup: step('cleanup', () => {}),
@@ -131,6 +134,17 @@ for (const code of ['invalid_pack', 'download_failed', 'unsupported']) {
     assertTracked(tracked, null, 'error', code);
   });
 }
+
+test('a failure after the manifest parsed keeps the pack id', async () => {
+  const { deps, tracked } = setup({
+    download: (url, onManifest) => {
+      onManifest(DOWNLOADED.pack);
+      throw new StickerPackError('download_failed', 'HTTP 404');
+    },
+  });
+  assert.equal((await runAddPack(MESSAGE, deps)).code, 'download_failed');
+  assertTracked(tracked, 'q-agent', 'error', 'download_failed');
+});
 
 test('any step that throws something odd still gives one unknown result', async () => {
   for (const name of ['isInstalled', 'stage', 'send']) {

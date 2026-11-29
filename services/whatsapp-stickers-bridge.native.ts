@@ -42,8 +42,10 @@ const deps: AddPackDeps = {
   },
   // expo/fetch reports the final URL after redirects on both platforms,
   // which the core's host check depends on. Packs are public, so no cookies.
-  download: (manifestUrl) => (
-    downloadPack(manifestUrl, (url, init) => fetch(url, { ...init, credentials: 'omit' }))
+  download: (manifestUrl, onManifest) => downloadPack(
+    manifestUrl,
+    (url, init) => fetch(url, { ...init, credentials: 'omit' }),
+    onManifest,
   ),
   stage,
   send: sendStickerPack,
