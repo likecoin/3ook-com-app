@@ -459,6 +459,17 @@ test('downloadPack: a timeout says so', async (t) => {
   await assert.rejects(promise, { code: 'download_failed', message: 'timed out after 20000 ms' });
 });
 
+test('downloadPack: assets resolve against the manifest URL after redirects', async () => {
+  const moved = 'https://3ook.com/packs/v2/q-agent/manifest.json';
+  const files = Object.fromEntries(Object.entries(packFiles()).map(([url, body]) => (
+    [url === BASE ? url : url.replace('/sticker-packs/', '/packs/v2/'), body]
+  )));
+  const fetchFn = fakeFetch(files, { urls: { [BASE]: moved } });
+  const result = await downloadPack(BASE, fetchFn);
+  assert.equal(result.pack.tray, 'https://3ook.com/packs/v2/q-agent/tray.png');
+  assert.deepEqual(fetchFn.calls.filter((url) => url.includes('/sticker-packs/')), [BASE]);
+});
+
 test('downloadPack: reports the manifest before images are fetched', async () => {
   const files = packFiles();
   delete files['https://3ook.com/sticker-packs/q-agent/02.webp'];

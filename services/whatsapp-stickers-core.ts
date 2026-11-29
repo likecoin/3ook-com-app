@@ -351,7 +351,7 @@ async function fetchBytes(
   maxBytes: number,
   fetchFn: FetchLike,
   outerSignal?: AbortSignal,
-): Promise<Uint8Array> {
+): Promise<{ bytes: Uint8Array; finalUrl: string }> {
   const controller = new AbortController();
   let timedOut = false;
   const timer = setTimeout(() => {
@@ -374,7 +374,7 @@ async function fetchBytes(
     if (!isAllowedStickerURL(response.url)) {
       throw new StickerPackError('download_failed', 'redirected to a disallowed URL');
     }
-    return readBounded(response, maxBytes);
+    return { bytes: await readBounded(response, maxBytes), finalUrl: response.url };
   };
   try {
     if (outerSignal?.aborted) controller.abort();
@@ -410,14 +410,15 @@ export async function downloadPack(
 ): Promise<DownloadedPack> {
   if (!isAllowedStickerURL(manifestUrl)) invalid('manifest URL is not allowed');
 
-  const manifestBytes = await fetchBytes(manifestUrl, MANIFEST_MAX_BYTES, fetchFn);
+  const manifest = await fetchBytes(manifestUrl, MANIFEST_MAX_BYTES, fetchFn);
   let raw: unknown;
   try {
-    raw = JSON.parse(new TextDecoder().decode(manifestBytes));
+    raw = JSON.parse(new TextDecoder().decode(manifest.bytes));
   } catch {
     invalid('manifest is not valid JSON');
   }
-  const pack = parseManifest(raw, manifestUrl);
+  // Relative assets belong next to the manifest that was actually served.
+  const pack = parseManifest(raw, manifest.finalUrl);
   onManifest?.(pack);
   const stickerMax = pack.animated ? ANIMATED_MAX_BYTES : STATIC_MAX_BYTES;
 
@@ -433,7 +434,8 @@ export async function downloadPack(
     while (next < jobs.length && !abort.signal.aborted) {
       const i = next++;
       try {
-        results[i] = await fetchBytes(jobs[i].url, jobs[i].max, fetchFn, abort.signal);
+        const { bytes } = await fetchBytes(jobs[i].url, jobs[i].max, fetchFn, abort.signal);
+        results[i] = bytes;
       } catch (error) {
         // Later failures may only be siblings stopped by this abort.
         if (!abort.signal.aborted) cause = error;
