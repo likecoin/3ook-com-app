@@ -301,6 +301,59 @@ test('downloadPack: a hung request is aborted after 20 seconds', async (t) => {
   await downloadRejects(promise, 'download_failed');
 });
 
+// expo/fetch can leave a body read pending forever when it is cancelled before streaming starts.
+test('downloadPack: a hung body read that ignores abort still times out', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const inner = fakeFetch(packFiles());
+  const promise = downloadPack(BASE, async (url, init) => {
+    const response = await inner(url, init);
+    response.body = { getReader: () => ({ read: () => new Promise(() => {}), cancel: async () => {} }) };
+    return response;
+  });
+  promise.catch(() => {});
+  await new Promise((r) => setImmediate(r));
+  t.mock.timers.tick(20_000);
+  await downloadRejects(promise, 'download_failed');
+});
+
+test('downloadPack: a failed sticker does not wait for a sibling read that ignores abort', { timeout: 2000 }, async () => {
+  const files = packFiles();
+  delete files['https://3ook.com/sticker-packs/q-agent/02.webp'];
+  const inner = fakeFetch(files);
+  await downloadRejects(downloadPack(BASE, async (url, init) => {
+    const response = await inner(url, init);
+    if (url.endsWith('01.webp')) {
+      response.body = { getReader: () => ({ read: () => new Promise(() => {}), cancel: async () => {} }) };
+    }
+    return response;
+  }), 'download_failed');
+});
+
+test('downloadPack: a rejected response aborts its request', async () => {
+  const signals = new Map();
+  const inner = fakeFetch(packFiles(), { urls: { [BASE]: 'https://evil.com/m.json' } });
+  await downloadRejects(downloadPack(BASE, (url, init) => {
+    signals.set(url, init.signal);
+    return inner(url, init);
+  }), 'download_failed');
+  assert.equal(signals.get(BASE).aborted, true);
+});
+
+test('downloadPack: a body shorter than content-length is download_failed', async () => {
+  const sticker = 'https://3ook.com/sticker-packs/q-agent/01.webp';
+  const withHeaders = (extra) => {
+    const inner = fakeFetch(packFiles({ stickerBytes: (i) => (i === 0 ? staticWebP(512, 100).slice(0, 60) : staticWebP()) }));
+    return async (url, init) => {
+      const response = await inner(url, init);
+      const headers = { 'content-length': '126', ...extra };
+      return url === sticker ? { ...response, headers: { get: (n) => headers[n] ?? null } } : response;
+    };
+  };
+  await downloadRejects(downloadPack(BASE, withHeaders({})), 'download_failed');
+  // Content-Length counts compressed bytes here, so it says nothing about the body read.
+  await downloadRejects(downloadPack(BASE, withHeaders({ 'content-encoding': 'gzip' })), 'invalid_pack');
+});
+
 test('downloadPack: a network error is download_failed', async () => {
   await downloadRejects(
     downloadPack(BASE, async () => {

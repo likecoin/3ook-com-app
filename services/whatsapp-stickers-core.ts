@@ -1,6 +1,8 @@
 // Pure validation and download logic for WhatsApp sticker packs.
 // Must not import expo or react-native, so Node can run it directly.
 
+import type { NativeStickerPack, SendStickerPackResult } from '../modules/whatsapp-stickers';
+
 export type StickerPackErrorCode =
   | 'whatsapp_not_installed'
   | 'invalid_pack'
@@ -273,11 +275,20 @@ async function readBounded(response: FetchResponseLike, maxBytes: number): Promi
   const tooLarge = () => new StickerPackError('invalid_pack', `file exceeds ${maxBytes} bytes`);
   const declared = Number(response.headers.get('content-length'));
   if (Number.isFinite(declared) && declared > maxBytes) throw tooLarge();
+  // On Android a dropped connection can end the body early without an error.
+  // Content-Length of an encoded body counts other bytes than the ones read.
+  const isEncoded = !!response.headers.get('content-encoding');
+  const checkComplete = (length: number) => {
+    if (!isEncoded && length < declared) {
+      throw new StickerPackError('download_failed', `got ${length} of ${declared} bytes`);
+    }
+  };
 
   const reader = response.body?.getReader();
   if (!reader) {
     const buffer = await response.arrayBuffer();
     if (buffer.byteLength > maxBytes) throw tooLarge();
+    checkComplete(buffer.byteLength);
     return new Uint8Array(buffer);
   }
   const chunks: Uint8Array[] = [];
@@ -293,6 +304,7 @@ async function readBounded(response: FetchResponseLike, maxBytes: number): Promi
     }
     chunks.push(value);
   }
+  checkComplete(total);
   const out = new Uint8Array(total);
   let pos = 0;
   for (const c of chunks) {
@@ -312,16 +324,28 @@ async function fetchBytes(
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
   const onOuterAbort = () => controller.abort();
   outerSignal?.addEventListener('abort', onOuterAbort);
-  try {
-    if (outerSignal?.aborted) controller.abort();
+  // expo/fetch can leave a body read pending forever after an abort,
+  // so waiting on the fetch alone would keep the whole request hanging.
+  const aborted = new Promise<never>((_, reject) => {
+    controller.signal.addEventListener('abort', () => {
+      reject(new StickerPackError('download_failed', 'request aborted'));
+    });
+  });
+  const load = async () => {
     const response = await fetchFn(url, { signal: controller.signal });
     if (!response.ok) throw new StickerPackError('download_failed', `HTTP ${response.status}`);
     // An empty url means the final host is unknown, so fail closed.
     if (!isAllowedStickerURL(response.url)) {
       throw new StickerPackError('download_failed', 'redirected to a disallowed URL');
     }
-    return await readBounded(response, maxBytes);
+    return readBounded(response, maxBytes);
+  };
+  try {
+    if (outerSignal?.aborted) controller.abort();
+    return await Promise.race([load(), aborted]);
   } catch (error) {
+    // Stops a body nobody will read, e.g. after a redirect to another host.
+    controller.abort();
     if (error instanceof StickerPackError) throw error;
     throw new StickerPackError('download_failed', error instanceof Error ? error.message : String(error));
   } finally {
@@ -398,5 +422,98 @@ export function getStoreLinks(identifier: string): { ios: string; android: strin
   return {
     ios: `https://apps.apple.com/app/id6757783481?pt=128517088&ct=${ct}&mt=8`,
     android: `https://play.google.com/store/apps/details?id=land.liker.book3app&referrer=${referrer}`,
+  };
+}
+
+export function toNativeStickerPack(downloaded: DownloadedPack, directory: string): NativeStickerPack {
+  const { tray: _tray, stickers, ...metadata } = downloaded.pack;
+  const links = getStoreLinks(metadata.identifier);
+  return {
+    ...metadata,
+    iosStoreLink: links.ios,
+    androidStoreLink: links.android,
+    directory,
+    trayFile: 'tray.png',
+    stickers: stickers.map(({ url: _url, ...sticker }, i) => ({ ...sticker, file: `sticker-${i}.webp` })),
+  };
+}
+
+export interface StickerPackResult {
+  type: 'whatsappStickerPackResult';
+  requestId: string;
+  status: SendStickerPackResult | 'error';
+  code?: StickerPackErrorCode;
+  message?: string;
+}
+
+export interface AddPackDeps {
+  isInstalled(): Promise<boolean>;
+  download(manifestUrl: string): Promise<DownloadedPack>;
+  /** Writes the files to disk for the native module to read. */
+  stage(downloaded: DownloadedPack): Promise<NativeStickerPack>;
+  send(pack: NativeStickerPack): Promise<SendStickerPackResult>;
+  /** Removes whatever `stage` wrote; runs even when it never did. */
+  cleanup(): Promise<void>;
+  track(event: string, properties: Record<string, string | null>): void;
+}
+
+const NATIVE_ERROR_CODES = new Map<unknown, StickerPackErrorCode>([
+  ['ERR_WHATSAPP_NOT_INSTALLED', 'whatsapp_not_installed'],
+  ['ERR_INVALID_PACK', 'invalid_pack'],
+  ['ERR_BUSY', 'busy'],
+  ['ERR_UNAVAILABLE', 'unsupported'],
+]);
+
+function toErrorCode(error: unknown): StickerPackErrorCode {
+  if (error instanceof StickerPackError) return error.code;
+  return NATIVE_ERROR_CODES.get((error as { code?: unknown } | null | undefined)?.code) ?? 'unknown';
+}
+
+let isAddingPack = false;
+
+// Never rejects: the web page waits for exactly one result per request.
+export async function runAddPack(
+  msg: Record<string, unknown>,
+  deps: AddPackDeps,
+): Promise<StickerPackResult> {
+  let packId: string | null = null;
+  let result: Omit<StickerPackResult, 'type' | 'requestId'>;
+  const ownsSlot = !isAddingPack;
+  try {
+    if (!ownsSlot) throw new StickerPackError('busy', 'another sticker pack is being added');
+    isAddingPack = true;
+    const { manifestUrl } = msg;
+    if (typeof manifestUrl !== 'string' || !isAllowedStickerURL(manifestUrl)) {
+      invalid('manifestUrl is missing or not allowed');
+    }
+    if (!(await deps.isInstalled())) throw new StickerPackError('whatsapp_not_installed');
+    const downloaded = await deps.download(manifestUrl);
+    packId = downloaded.pack.identifier;
+    result = { status: await deps.send(await deps.stage(downloaded)) };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    result = { status: 'error', code: toErrorCode(error), message };
+  }
+  if (ownsSlot) {
+    try {
+      await deps.cleanup();
+    } catch (error) {
+      console.warn('[whatsapp-stickers] cleanup failed', error);
+    }
+    isAddingPack = false;
+  }
+  try {
+    deps.track('whatsapp_sticker_pack_result', {
+      pack_id: packId,
+      status: result.status,
+      code: result.code ?? null,
+    });
+  } catch (error) {
+    console.warn('[whatsapp-stickers] track failed', error);
+  }
+  return {
+    type: 'whatsappStickerPackResult',
+    requestId: typeof msg.requestId === 'string' ? msg.requestId : '',
+    ...result,
   };
 }

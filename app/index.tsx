@@ -58,6 +58,10 @@ import {
   isVolumeKeyPagingSupported,
   registerVolumeKeyEventListeners,
 } from '../services/volume-key-bridge';
+import {
+  getWhatsAppStickerHandlers,
+  isWhatsAppStickersAvailable,
+} from '../services/whatsapp-stickers-bridge';
 
 // Appended to (not replacing) the system WebView UA via applicationNameForUserAgent,
 // so the real Chromium version stays visible to the web app, server, and analytics.
@@ -105,6 +109,9 @@ const NATIVE_BRIDGE_FEATURES: readonly string[] = [
   // Hardware volume keys turn pages while web sends setVolumeKeyPaging true;
   // presses arrive as volumeKeyPressed. Android only, see modules/volume-keys.
   ...(isVolumeKeyPagingSupported() ? ['volumeKeyPaging'] : []),
+  // Hands a sticker pack to WhatsApp on addWhatsAppStickerPack;
+  // every request is answered by one whatsappStickerPackResult.
+  ...(isWhatsAppStickersAvailable() ? ['whatsappStickers'] : []),
 ];
 // Also posts documentStart once per real document load; onLoadStart can't
 // stand in for it, since Android fires that on SPA history changes too.
@@ -230,6 +237,7 @@ export default function App() {
     registerHandlers(getStoreReviewHandlers());
     registerHandlers(getWebViewCacheHandlers(clearWebViewCacheAndReload));
     registerHandlers(getVolumeKeyHandlers());
+    registerHandlers(getWhatsAppStickerHandlers(sendToWebView));
     // identifyUser/resetUser fan out to analytics (base), RevenueCat logIn/Out
     // (IAP wrap), then Intercom (outer wrap) — one identity event, three sinks.
     registerHandlers(
