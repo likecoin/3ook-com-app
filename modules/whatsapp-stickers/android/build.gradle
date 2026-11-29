@@ -1,0 +1,18 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+android {
+  namespace "expo.modules.whatsappstickers"
+  defaultConfig {
+    versionCode 1
+    versionName '0.0.1'
+  }
+}
+
+dependencies {
+  testImplementation 'junit:junit:4.13.2'
+  // android.jar only stubs org.json, so JVM tests need the real classes.
+  testImplementation 'org.json:json:20240303'
+}
