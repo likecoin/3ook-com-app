@@ -315,13 +315,13 @@ export function inspectPNG(bytes: Uint8Array): { width: number; height: number }
 
 async function readBounded(response: FetchResponseLike, maxBytes: number): Promise<Uint8Array> {
   const tooLarge = () => new StickerPackError('invalid_pack', `file exceeds ${maxBytes} bytes`);
-  const declared = Number(response.headers.get('content-length'));
-  if (Number.isFinite(declared) && declared > maxBytes) throw tooLarge();
-  // On Android a dropped connection can end the body early without an error.
   // Content-Length of an encoded body counts other bytes than the ones read.
   const isEncoded = !!response.headers.get('content-encoding');
+  const declared = isEncoded ? NaN : Number(response.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) throw tooLarge();
+  // On Android a dropped connection can end the body early without an error.
   const checkComplete = (length: number) => {
-    if (!isEncoded && length < declared) {
+    if (length < declared) {
       throw new StickerPackError('download_failed', `got ${length} of ${declared} bytes`);
     }
   };

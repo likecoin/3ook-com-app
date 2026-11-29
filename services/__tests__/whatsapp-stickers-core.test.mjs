@@ -470,6 +470,22 @@ test('downloadPack: a complete encoded body may be shorter than Content-Length',
   assert.equal(result.stickers.length, 3);
 });
 
+test('downloadPack: Content-Length of an encoded body does not decide the size limit', async () => {
+  const encoded = (files, bodies) => {
+    const inner = fakeFetch(files, { bodies });
+    const headers = { 'content-length': String(10 * 1024 * KB), 'content-encoding': 'gzip' };
+    return async (url, init) => ({ ...(await inner(url, init)), headers: { get: (n) => headers[n] ?? null } });
+  };
+  for (const bodies of ['arrayBuffer', 'stream']) {
+    const result = await downloadPack(BASE, encoded(packFiles(), bodies));
+    assert.equal(result.stickers.length, 3);
+    await assert.rejects(
+      downloadPack(BASE, encoded(packFiles({ stickerBytes: () => staticWebP(512, 100 * KB) }), bodies)),
+      { code: 'invalid_pack', message: `file exceeds ${100 * KB} bytes` },
+    );
+  }
+});
+
 test('downloadPack: the first real error is reported, not a sibling abort', async () => {
   const files = packFiles();
   delete files['https://3ook.com/sticker-packs/q-agent/02.webp'];
