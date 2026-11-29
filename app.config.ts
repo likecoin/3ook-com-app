@@ -98,6 +98,7 @@ const config: ExpoConfig = {
         NSAllowsArbitraryLoadsForMedia: true,
       },
       UIBackgroundModes: ['remote-notification'],
+      LSApplicationQueriesSchemes: ['whatsapp'],
     },
   },
   android: {
