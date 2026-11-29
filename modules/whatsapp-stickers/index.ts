@@ -41,9 +41,9 @@ export function isWhatsAppInstalled(): Promise<boolean> {
 }
 
 /**
- * Hands a downloaded pack to WhatsApp. Rejects with `ERR_WHATSAPP_NOT_INSTALLED`,
- * `ERR_INVALID_PACK` or `ERR_BUSY`, or `ERR_UNAVAILABLE` without the native module.
- * iOS gives no receipt, so success there is always `handedOff`.
+ * Resolves with `handedOff` on iOS, which gives no receipt, and `added` or `cancelled` on Android.
+ * Rejects with `ERR_WHATSAPP_NOT_INSTALLED`, `ERR_INVALID_PACK`, `ERR_BUSY` or `ERR_UNAVAILABLE`;
+ * Android also with other `ERR_*` codes, such as when the activity is destroyed or missing.
  */
 export async function sendStickerPack(
   payload: NativeStickerPack,
