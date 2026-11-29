@@ -86,7 +86,6 @@ class WhatsAppStickersModule : Module() {
 
   // Only touched on the main thread, where Android delivers activity results and lifecycle.
   private var pending: PendingRequest? = null
-  private var requestCount = 0
 
   private val context: Context
     get() = appContext.reactContext ?: throw Exceptions.ReactContextLost()
@@ -195,5 +194,9 @@ class WhatsAppStickersModule : Module() {
     private const val FIRST_REQUEST_CODE = 0x5740
     private const val REQUEST_CODE_COUNT = 64
     private val WHATSAPP_PACKAGES = listOf("com.whatsapp", "com.whatsapp.w4b")
+
+    // Shared, so a module created by a JS reload does not reuse the code of a request still open.
+    // Only touched on the main thread.
+    private var requestCount = 0
   }
 }
