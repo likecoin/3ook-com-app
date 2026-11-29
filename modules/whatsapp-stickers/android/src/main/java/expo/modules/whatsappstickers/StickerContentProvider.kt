@@ -162,6 +162,7 @@ class StickerContentProvider : ContentProvider() {
 
     internal fun authority(context: Context) = "${context.packageName}.whatsappstickers"
 
-    internal fun store(context: Context) = StickerPackStore(File(context.filesDir, "whatsapp-stickers"))
+    // Auto Backup has a small quota, and packs can be downloaded again.
+    internal fun store(context: Context) = StickerPackStore(File(context.noBackupFilesDir, "whatsapp-stickers"))
   }
 }
