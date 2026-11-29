@@ -406,7 +406,6 @@ export async function downloadPack(
   ];
   const results: Uint8Array[] = new Array(jobs.length);
   const abort = new AbortController();
-  let failed = false;
   let cause: unknown;
   let next = 0;
   const worker = async () => {
@@ -416,14 +415,13 @@ export async function downloadPack(
         results[i] = await fetchBytes(jobs[i].url, jobs[i].max, fetchFn, abort.signal);
       } catch (error) {
         // Later failures may only be siblings stopped by this abort.
-        if (!failed) cause = error;
-        failed = true;
+        if (!abort.signal.aborted) cause = error;
         abort.abort();
       }
     }
   };
   await Promise.all(Array.from({ length: Math.min(CONCURRENCY, jobs.length) }, worker));
-  if (failed) throw cause;
+  if (abort.signal.aborted) throw cause;
 
   const [tray, ...stickers] = results;
   const trayInfo = inspectPNG(tray);
