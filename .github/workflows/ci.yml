@@ -36,5 +36,8 @@ jobs:
       - name: Typecheck
         run: npx tsc --noEmit
 
+      - name: Test
+        run: npm test
+
       - name: Export web build
         run: npx expo export --platform web

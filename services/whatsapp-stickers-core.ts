@@ -1,0 +1,402 @@
+// Pure validation and download logic for WhatsApp sticker packs.
+// Must not import expo or react-native, so Node can run it directly.
+
+export type StickerPackErrorCode =
+  | 'whatsapp_not_installed'
+  | 'invalid_pack'
+  | 'download_failed'
+  | 'unsupported'
+  | 'busy'
+  | 'unknown';
+
+export class StickerPackError extends Error {
+  code: StickerPackErrorCode;
+
+  constructor(code: StickerPackErrorCode, message?: string) {
+    super(message ?? code);
+    this.name = 'StickerPackError';
+    this.code = code;
+  }
+}
+
+export interface ParsedSticker {
+  url: string;
+  emojis: string[];
+  accessibilityText?: string;
+}
+
+export interface ParsedStickerPack {
+  identifier: string;
+  name: string;
+  publisher: string;
+  animated: boolean;
+  imageDataVersion: string;
+  publisherWebsite?: string;
+  privacyPolicyWebsite?: string;
+  licenseAgreementWebsite?: string;
+  tray: string;
+  stickers: ParsedSticker[];
+}
+
+export interface DownloadedPack {
+  pack: ParsedStickerPack;
+  tray: Uint8Array;
+  stickers: Uint8Array[];
+}
+
+export interface FetchResponseLike {
+  ok: boolean;
+  status: number;
+  url: string;
+  headers: { get(name: string): string | null };
+  body?: { getReader(): { read(): Promise<{ done: boolean; value?: Uint8Array }>; cancel(): Promise<void> } } | null;
+  arrayBuffer(): Promise<ArrayBuffer>;
+}
+
+export type FetchLike = (
+  url: string,
+  init: { signal: AbortSignal },
+) => Promise<FetchResponseLike>;
+
+const KB = 1024;
+const MANIFEST_MAX_BYTES = 64 * KB;
+const STATIC_MAX_BYTES = 100 * KB;
+const ANIMATED_MAX_BYTES = 500 * KB;
+const TRAY_MAX_BYTES = 50 * KB;
+const STICKER_SIZE = 512;
+const TRAY_SIZE = 96;
+const MAX_DURATION_MS = 10_000;
+const MIN_FRAME_MS = 8;
+const MIN_STICKERS = 3;
+const MAX_STICKERS = 30;
+const TIMEOUT_MS = 20_000;
+const CONCURRENCY = 4;
+const IDENTIFIER_PATTERN = /^[A-Za-z0-9_.-]{1,128}$/;
+
+export function isAllowedStickerURL(url: string): boolean {
+  try {
+    const u = new URL(url);
+    return (
+      u.protocol === 'https:'
+      && u.hostname === '3ook.com'
+      && u.port === ''
+      && u.username === ''
+      && u.password === ''
+    );
+  } catch {
+    return false;
+  }
+}
+
+function invalid(message: string): never {
+  throw new StickerPackError('invalid_pack', message);
+}
+
+function requireString(value: unknown, field: string, maxLength: number): string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > maxLength) {
+    invalid(`${field} must be a string of 1-${maxLength} characters`);
+  }
+  return value;
+}
+
+function optionalWebsite(value: unknown, field: string): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string') return invalid(`${field} must be a string`);
+  try {
+    const u = new URL(value);
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') throw new Error();
+  } catch {
+    return invalid(`${field} must be an http(s) URL`);
+  }
+  return value;
+}
+
+function resolveAllowedURL(value: unknown, base: string, field: string): string {
+  if (typeof value !== 'string' || value.length === 0) invalid(`${field} missing`);
+  let resolved: string;
+  try {
+    resolved = new URL(value, base).href;
+  } catch {
+    return invalid(`${field} is not a valid URL`);
+  }
+  if (!isAllowedStickerURL(resolved)) invalid(`${field} is not an allowed URL`);
+  return resolved;
+}
+
+export function parseManifest(raw: unknown, manifestUrl: string): ParsedStickerPack {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    invalid('manifest must be an object');
+  }
+  const m = raw as Record<string, unknown>;
+
+  const identifier = m.identifier;
+  if (
+    typeof identifier !== 'string'
+    || !IDENTIFIER_PATTERN.test(identifier)
+    || identifier === '.'
+    || identifier === '..'
+  ) {
+    invalid('identifier is invalid');
+  }
+  const name = requireString(m.name, 'name', 128);
+  const publisher = requireString(m.publisher, 'publisher', 128);
+  if (typeof m.animated !== 'boolean') invalid('animated must be a boolean');
+  const animated = m.animated;
+  const imageDataVersion = requireString(m.imageDataVersion, 'imageDataVersion', 128);
+  const tray = resolveAllowedURL(m.trayImage, manifestUrl, 'trayImage');
+
+  const rawStickers = m.stickers;
+  if (
+    !Array.isArray(rawStickers)
+    || rawStickers.length < MIN_STICKERS
+    || rawStickers.length > MAX_STICKERS
+  ) {
+    invalid(`stickers must have ${MIN_STICKERS}-${MAX_STICKERS} items`);
+  }
+  const accessibilityLimit = animated ? 255 : 125;
+  const stickers = rawStickers.map((item: unknown, i): ParsedSticker => {
+    if (typeof item !== 'object' || item === null) invalid(`stickers[${i}] must be an object`);
+    const s = item as Record<string, unknown>;
+    const url = resolveAllowedURL(s.image, manifestUrl, `stickers[${i}].image`);
+    const emojis = s.emojis;
+    if (
+      !Array.isArray(emojis)
+      || emojis.length < 1
+      || emojis.length > 3
+      || !emojis.every((e) => typeof e === 'string' && e.length > 0)
+    ) {
+      invalid(`stickers[${i}].emojis must have 1-3 emoji`);
+    }
+    const result: ParsedSticker = { url, emojis: emojis as string[] };
+    if (s.accessibilityText !== undefined) {
+      if (typeof s.accessibilityText !== 'string' || s.accessibilityText.length > accessibilityLimit) {
+        invalid(`stickers[${i}].accessibilityText is too long`);
+      }
+      result.accessibilityText = s.accessibilityText;
+    }
+    return result;
+  });
+
+  const pack: ParsedStickerPack = {
+    identifier,
+    name,
+    publisher,
+    animated,
+    imageDataVersion,
+    tray,
+    stickers,
+  };
+  const publisherWebsite = optionalWebsite(m.publisherWebsite, 'publisherWebsite');
+  const privacyPolicyWebsite = optionalWebsite(m.privacyPolicyWebsite, 'privacyPolicyWebsite');
+  const licenseAgreementWebsite = optionalWebsite(m.licenseAgreementWebsite, 'licenseAgreementWebsite');
+  if (publisherWebsite) pack.publisherWebsite = publisherWebsite;
+  if (privacyPolicyWebsite) pack.privacyPolicyWebsite = privacyPolicyWebsite;
+  if (licenseAgreementWebsite) pack.licenseAgreementWebsite = licenseAgreementWebsite;
+  return pack;
+}
+
+const u24 = (b: Uint8Array, o: number) => b[o] | (b[o + 1] << 8) | (b[o + 2] << 16);
+const u32 = (b: Uint8Array, o: number) => (u24(b, o) | (b[o + 3] << 24)) >>> 0;
+const tag = (b: Uint8Array, o: number) => String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3]);
+
+export interface WebPInfo {
+  width: number;
+  height: number;
+  animated: boolean;
+  durationMs: number;
+  minFrameMs: number;
+}
+
+export function inspectWebP(bytes: Uint8Array): WebPInfo | null {
+  if (bytes.length < 20 || tag(bytes, 0) !== 'RIFF' || tag(bytes, 8) !== 'WEBP') return null;
+  let width = 0;
+  let height = 0;
+  let animated = false;
+  let haveSize = false;
+  let durationMs = 0;
+  let minFrameMs = Infinity;
+  let frames = 0;
+
+  let offset = 12;
+  while (offset + 8 <= bytes.length) {
+    const type = tag(bytes, offset);
+    const size = u32(bytes, offset + 4);
+    const data = offset + 8;
+    if (data + size > bytes.length) return null;
+    if (type === 'VP8X') {
+      if (size < 10) return null;
+      animated = (bytes[data] & 0x02) !== 0;
+      width = u24(bytes, data + 4) + 1;
+      height = u24(bytes, data + 7) + 1;
+      haveSize = true;
+    } else if (type === 'ANMF') {
+      if (size < 16) return null;
+      const d = u24(bytes, data + 12);
+      durationMs += d;
+      minFrameMs = Math.min(minFrameMs, d);
+      frames++;
+    } else if (!haveSize && type === 'VP8L') {
+      if (size < 5 || bytes[data] !== 0x2f) return null;
+      const bits = u32(bytes, data + 1);
+      width = (bits & 0x3fff) + 1;
+      height = ((bits >>> 14) & 0x3fff) + 1;
+      haveSize = true;
+    } else if (!haveSize && type === 'VP8 ') {
+      if (size < 10 || bytes[data + 3] !== 0x9d || bytes[data + 4] !== 0x01 || bytes[data + 5] !== 0x2a) {
+        return null;
+      }
+      width = (bytes[data + 6] | (bytes[data + 7] << 8)) & 0x3fff;
+      height = (bytes[data + 8] | (bytes[data + 9] << 8)) & 0x3fff;
+      haveSize = true;
+    }
+    offset = data + size + (size & 1);
+  }
+
+  if (!haveSize) return null;
+  if (animated) {
+    if (frames === 0) return null;
+    return { width, height, animated: true, durationMs, minFrameMs };
+  }
+  return { width, height, animated: false, durationMs: 0, minFrameMs: 0 };
+}
+
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+export function inspectPNG(bytes: Uint8Array): { width: number; height: number } | null {
+  if (bytes.length < 24 || !PNG_SIGNATURE.every((v, i) => bytes[i] === v)) return null;
+  if (tag(bytes, 12) !== 'IHDR') return null;
+  const be32 = (o: number) => ((bytes[o] << 24) | (bytes[o + 1] << 16) | (bytes[o + 2] << 8) | bytes[o + 3]) >>> 0;
+  return { width: be32(16), height: be32(20) };
+}
+
+async function readBounded(response: FetchResponseLike, maxBytes: number): Promise<Uint8Array> {
+  const tooLarge = () => new StickerPackError('invalid_pack', `file exceeds ${maxBytes} bytes`);
+  const declared = Number(response.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) throw tooLarge();
+
+  const reader = response.body?.getReader();
+  if (!reader) {
+    const buffer = await response.arrayBuffer();
+    if (buffer.byteLength > maxBytes) throw tooLarge();
+    return new Uint8Array(buffer);
+  }
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    total += value.length;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw tooLarge();
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let pos = 0;
+  for (const c of chunks) {
+    out.set(c, pos);
+    pos += c.length;
+  }
+  return out;
+}
+
+async function fetchBytes(
+  url: string,
+  maxBytes: number,
+  fetchFn: FetchLike,
+  outerSignal?: AbortSignal,
+): Promise<Uint8Array> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  const onOuterAbort = () => controller.abort();
+  outerSignal?.addEventListener('abort', onOuterAbort);
+  try {
+    if (outerSignal?.aborted) controller.abort();
+    const response = await fetchFn(url, { signal: controller.signal });
+    if (!response.ok) throw new StickerPackError('download_failed', `HTTP ${response.status}`);
+    // Some runtimes leave url empty; the requested url is already validated.
+    if (response.url && !isAllowedStickerURL(response.url)) {
+      throw new StickerPackError('download_failed', 'redirected to a disallowed URL');
+    }
+    return await readBounded(response, maxBytes);
+  } catch (error) {
+    if (error instanceof StickerPackError) throw error;
+    throw new StickerPackError('download_failed', error instanceof Error ? error.message : String(error));
+  } finally {
+    clearTimeout(timer);
+    outerSignal?.removeEventListener('abort', onOuterAbort);
+  }
+}
+
+function validateSticker(bytes: Uint8Array, animated: boolean, index: number): void {
+  const info = inspectWebP(bytes);
+  if (!info) invalid(`sticker ${index} is not a valid WebP`);
+  if (info.width !== STICKER_SIZE || info.height !== STICKER_SIZE) {
+    invalid(`sticker ${index} must be ${STICKER_SIZE}x${STICKER_SIZE}`);
+  }
+  if (info.animated !== animated) invalid(`sticker ${index} animation does not match the pack`);
+  if (animated && (info.durationMs > MAX_DURATION_MS || info.minFrameMs < MIN_FRAME_MS)) {
+    invalid(`sticker ${index} animation timing is out of range`);
+  }
+}
+
+export async function downloadPack(manifestUrl: string, fetchFn: FetchLike): Promise<DownloadedPack> {
+  if (!isAllowedStickerURL(manifestUrl)) invalid('manifest URL is not allowed');
+
+  const manifestBytes = await fetchBytes(manifestUrl, MANIFEST_MAX_BYTES, fetchFn);
+  let raw: unknown;
+  try {
+    raw = JSON.parse(new TextDecoder().decode(manifestBytes));
+  } catch {
+    invalid('manifest is not valid JSON');
+  }
+  const pack = parseManifest(raw, manifestUrl);
+  const stickerMax = pack.animated ? ANIMATED_MAX_BYTES : STATIC_MAX_BYTES;
+
+  const jobs = [
+    { url: pack.tray, max: TRAY_MAX_BYTES },
+    ...pack.stickers.map((s) => ({ url: s.url, max: stickerMax })),
+  ];
+  const results: Uint8Array[] = new Array(jobs.length);
+  const abort = new AbortController();
+  let next = 0;
+  const worker = async () => {
+    while (next < jobs.length && !abort.signal.aborted) {
+      const i = next++;
+      try {
+        results[i] = await fetchBytes(jobs[i].url, jobs[i].max, fetchFn, abort.signal);
+      } catch (error) {
+        abort.abort();
+        throw error;
+      }
+    }
+  };
+  const settled = await Promise.allSettled(
+    Array.from({ length: Math.min(CONCURRENCY, jobs.length) }, worker),
+  );
+  const failures = settled.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+  if (failures.length > 0) {
+    // Aborts of sibling workers surface as download_failed; prefer the first real cause.
+    const root = failures.find((f) => f.reason instanceof StickerPackError && f.reason.code === 'invalid_pack');
+    throw (root ?? failures[0]).reason;
+  }
+
+  const [tray, ...stickers] = results;
+  const trayInfo = inspectPNG(tray);
+  if (!trayInfo || trayInfo.width !== TRAY_SIZE || trayInfo.height !== TRAY_SIZE) {
+    invalid(`tray must be a ${TRAY_SIZE}x${TRAY_SIZE} PNG`);
+  }
+  stickers.forEach((bytes, i) => validateSticker(bytes, pack.animated, i));
+  return { pack, tray, stickers };
+}
+
+export function getStoreLinks(identifier: string): { ios: string; android: string } {
+  const ct = identifier.replace(/[^\w-]/g, '_').slice(0, 40);
+  const referrer = encodeURIComponent(`utm_source=whatsapp&utm_medium=sticker&utm_campaign=${identifier}`);
+  return {
+    ios: `https://apps.apple.com/app/id6757783481?pt=128517088&ct=${ct}&mt=8`,
+    android: `https://play.google.com/store/apps/details?id=land.liker.book3app&referrer=${referrer}`,
+  };
+}
