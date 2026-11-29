@@ -67,7 +67,9 @@ internal class StickerPackStore(private val root: File) {
     }
 
     val kept = installed.fileNames + CONTENTS_FILE
-    target.listFiles()?.filterNot { it.name in kept }?.forEach { it.deleteRecursively() }
+    synchronized(pruneLock) {
+      target.listFiles()?.filterNot { it.name in kept }?.forEach { it.deleteRecursively() }
+    }
   }
 
   fun readAll(): List<StickerPack> =
@@ -85,8 +87,14 @@ internal class StickerPackStore(private val root: File) {
     }
   }
 
-  /** Returns the image only if the pack's own metadata lists it. */
-  fun findFile(identifier: String, fileName: String): File? {
+  /**
+   * Runs [open] on the image, only if the pack's own metadata lists it.
+   * An update cannot remove the file until [open] returns, and an open descriptor outlives it.
+   */
+  fun <T> openFile(identifier: String, fileName: String, open: (File) -> T): T? =
+    synchronized(pruneLock) { findFile(identifier, fileName)?.let(open) }
+
+  private fun findFile(identifier: String, fileName: String): File? {
     val pack = read(identifier) ?: return null
     if (fileName !in pack.fileNames) return null
     val directory = packDirectory(identifier) ?: return null
@@ -160,6 +168,9 @@ internal class StickerPackStore(private val root: File) {
 
     // Shared, as a JS reload can briefly leave two module instances alive.
     private val installLock = Any()
+
+    // Separate from installLock, so readers never wait for images to be copied.
+    private val pruneLock = Any()
 
     fun isValidIdentifier(identifier: String): Boolean = (
       IDENTIFIER_PATTERN.matches(identifier) &&

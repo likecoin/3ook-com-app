@@ -1,6 +1,7 @@
 package expo.modules.whatsappstickers
 
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
@@ -58,7 +59,9 @@ class StickerPackStoreTest {
 
   private fun directoryUri() = source.toURI().toString()
 
-  private fun content(identifier: String, fileName: String) = store.findFile(identifier, fileName)?.readText()
+  private fun findFile(identifier: String, fileName: String): File? = store.openFile(identifier, fileName) { it }
+
+  private fun content(identifier: String, fileName: String) = findFile(identifier, fileName)?.readText()
 
   private fun packDirectory() = File(root, "q-agent")
 
@@ -116,7 +119,7 @@ class StickerPackStoreTest {
     assertEquals("2", updated.imageDataVersion)
     assertEquals("a v2", content("q-agent", updated.stickers[0].file))
     assertNotEquals(old.stickers[0].file, updated.stickers[0].file)
-    assertNull(store.findFile("q-agent", old.stickers[0].file))
+    assertNull(findFile("q-agent", old.stickers[0].file))
     val expected = updated.stickers.map { it.file }.toSet() + updated.trayFile + "contents.json"
     assertEquals(expected, packDirectory().list()!!.toSet())
   }
@@ -198,7 +201,7 @@ class StickerPackStoreTest {
     File(packDirectory(), "sticker-01-dead.webp").writeText("orphan")
 
     assertVersion1IsReadable()
-    assertNull(store.findFile("q-agent", "sticker-01-dead.webp"))
+    assertNull(findFile("q-agent", "sticker-01-dead.webp"))
 
     store.install(pack(), directoryUri())
     assertVersion1IsReadable()
@@ -223,9 +226,9 @@ class StickerPackStoreTest {
     File(root, "secret.webp").writeText("secret")
 
     listOf("extra.webp", "contents.json", "../secret.webp", "", ".", "..", "/etc/hosts", "a.webp").forEach {
-      assertNull("served $it", store.findFile("q-agent", it))
+      assertNull("served $it", findFile("q-agent", it))
     }
-    assertNull(store.findFile("other", store.read("q-agent")!!.trayFile))
+    assertNull(findFile("other", store.read("q-agent")!!.trayFile))
   }
 
   @Test
@@ -236,7 +239,7 @@ class StickerPackStoreTest {
     val json = JSONObject(contents.readText())
     contents.writeText(json.put("tray_file", "../secret.png").toString())
 
-    assertNull(store.findFile("q-agent", "../secret.png"))
+    assertNull(findFile("q-agent", "../secret.png"))
   }
 
   @Test
@@ -247,7 +250,7 @@ class StickerPackStoreTest {
     tray.delete()
     Files.createSymbolicLink(tray.toPath(), secret.toPath())
 
-    assertNull(store.findFile("q-agent", tray.name))
+    assertNull(findFile("q-agent", tray.name))
   }
 
   @Test
@@ -265,7 +268,7 @@ class StickerPackStoreTest {
   fun `rejects unsafe identifiers on read and install`() {
     listOf("", ".", "..", "../q-agent", "a/b", "a b", "q-agent\n", "a".repeat(129)).forEach {
       assertNull(store.read(it))
-      assertNull(store.findFile(it, "tray.png"))
+      assertNull(findFile(it, "tray.png"))
       assertThrows(InvalidStickerPackException::class.java) {
         store.install(pack(identifier = it), directoryUri())
       }
@@ -313,6 +316,54 @@ class StickerPackStoreTest {
     store.install(pack(), directoryUri())
 
     val name = store.read("q-agent")!!.stickers[0].file
-    assertArrayEquals(bytes, store.findFile("q-agent", name)!!.readBytes())
+    assertArrayEquals(bytes, findFile("q-agent", name)!!.readBytes())
+  }
+
+  @Test
+  fun `an update cannot remove a file between lookup and open`() {
+    store.install(pack(), directoryUri())
+    val oldName = store.read("q-agent")!!.stickers[0].file
+    writeSource("a.webp", "a v2")
+    val update = Thread { store.install(pack(imageDataVersion = "2"), directoryUri()) }
+
+    val opened = store.openFile("q-agent", oldName) { file ->
+      update.start()
+      // Let the update get as far as it can: past copying and the metadata swap, then stopped or done.
+      waitUntil { store.read("q-agent")?.imageDataVersion == "2" }
+      waitUntil { update.state == Thread.State.BLOCKED || update.state == Thread.State.TERMINATED }
+      file.inputStream()
+    }
+
+    update.join(WAIT_MS)
+    assertFalse(update.isAlive)
+    assertNull(findFile("q-agent", oldName))
+    assertFalse(File(packDirectory(), oldName).exists())
+    // An open descriptor outlives the file.
+    assertEquals("a v1", opened!!.use { it.readBytes().decodeToString() })
+  }
+
+  @Test
+  fun `opening is released when the opener fails`() {
+    store.install(pack(), directoryUri())
+    val name = store.read("q-agent")!!.trayFile
+
+    assertThrows(IOException::class.java) { store.openFile("q-agent", name) { throw IOException("no") } }
+
+    val update = Thread { store.install(pack(imageDataVersion = "2"), directoryUri()) }
+    update.start()
+    update.join(WAIT_MS)
+    assertEquals("2", store.read("q-agent")!!.imageDataVersion)
+  }
+
+  private fun waitUntil(condition: () -> Boolean) {
+    val deadline = System.nanoTime() + WAIT_MS * 1_000_000
+    while (!condition()) {
+      assertTrue("timed out", System.nanoTime() < deadline)
+      Thread.sleep(1)
+    }
+  }
+
+  private companion object {
+    const val WAIT_MS = 5_000L
   }
 }

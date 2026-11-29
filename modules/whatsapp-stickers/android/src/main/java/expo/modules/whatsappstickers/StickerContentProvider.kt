@@ -73,13 +73,12 @@ class StickerContentProvider : ContentProvider() {
     if (mode != "r") throw SecurityException("Stickers are read-only")
 
     val path = StickerPath.parse(uri.pathSegments) as? StickerPath.Asset
-    val file = path?.let { store.findFile(it.identifier, it.fileName) }
-      ?: throw FileNotFoundException("No sticker at $uri")
-    return AssetFileDescriptor(
-      ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY),
-      0,
-      AssetFileDescriptor.UNKNOWN_LENGTH,
-    )
+    val descriptor = path?.let {
+      store.openFile(it.identifier, it.fileName) { file ->
+        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+      }
+    } ?: throw FileNotFoundException("No sticker at $uri")
+    return AssetFileDescriptor(descriptor, 0, AssetFileDescriptor.UNKNOWN_LENGTH)
   }
 
   override fun getType(uri: Uri): String {
