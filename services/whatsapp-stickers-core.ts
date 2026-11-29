@@ -264,7 +264,9 @@ export function inspectWebP(bytes: Uint8Array): WebPInfo | null {
 
   if (!extended || !canvas || (bytes[extended.data] & 0x02) === 0) {
     const image = inspectEncodedImage(bytes, chunks);
-    return image && { ...(canvas ?? image), animated: false, durationMs: 0, minFrameMs: 0 };
+    if (!image) return null;
+    if (canvas && (image.width !== canvas.width || image.height !== canvas.height)) return null;
+    return { ...image, animated: false, durationMs: 0, minFrameMs: 0 };
   }
 
   const frames = chunks.filter((c) => c.type === 'ANMF');
@@ -274,7 +276,15 @@ export function inspectWebP(bytes: Uint8Array): WebPInfo | null {
   for (const { data, size } of frames) {
     if (size < 16) return null;
     const frameChunks = readChunks(bytes, data + 16, data + size);
-    if (!frameChunks || !inspectEncodedImage(bytes, frameChunks)) return null;
+    const image = frameChunks && inspectEncodedImage(bytes, frameChunks);
+    if (!image) return null;
+    // Frames may cover only part of the canvas; offsets are stored halved.
+    const x = u24(bytes, data) * 2;
+    const y = u24(bytes, data + 3) * 2;
+    const width = u24(bytes, data + 6) + 1;
+    const height = u24(bytes, data + 9) + 1;
+    if (image.width !== width || image.height !== height) return null;
+    if (x + width > canvas.width || y + height > canvas.height) return null;
     const frameMs = u24(bytes, data + 12);
     durationMs += frameMs;
     minFrameMs = Math.min(minFrameMs, frameMs);

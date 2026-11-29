@@ -28,9 +28,9 @@ const vp8 = (size, dataLength) => (
   chunk('VP8 ', [0, 0, 0, 0x9d, 0x01, 0x2a, ...le(size, 2), ...le(size, 2), ...new Array(dataLength).fill(0)])
 );
 const vp8x = (size, flags) => chunk('VP8X', [flags, 0, 0, 0, ...le(size - 1, 3), ...le(size - 1, 3)]);
-const anmf = (size, duration, image) => (
-  chunk('ANMF', [...le(0, 3), ...le(0, 3), ...le(size - 1, 3), ...le(size - 1, 3), ...le(duration, 3), 0, ...image])
-);
+const anmf = (size, duration, image, { x = 0, y = 0, height = size } = {}) => chunk('ANMF', [
+  ...le(x / 2, 3), ...le(y / 2, 3), ...le(size - 1, 3), ...le(height - 1, 3), ...le(duration, 3), 0, ...image,
+]);
 const webp = (...chunks) => new Uint8Array(riff(chunks));
 
 const staticWebP = (size = 512, dataLength = 8) => webp(vp8l(size, dataLength));
@@ -185,6 +185,39 @@ test('inspectWebP rejects images without encoded data', () => {
     'frame image running past the frame': webp(vp8x(512, 0x02), anmf(512, 100, vp8l(512, 8).slice(0, -4)), good),
   };
   for (const [name, bytes] of Object.entries(bad)) assert.equal(inspectWebP(bytes), null, name);
+});
+
+test('inspectWebP requires a still image to fill its VP8X canvas', () => {
+  for (const image of [vp8l(256, 8), vp8(256, 8), vp8l(1024, 8)]) {
+    assert.equal(inspectWebP(webp(vp8x(512, 0), image)), null);
+  }
+});
+
+test('inspectWebP accepts partial frames inside the canvas', () => {
+  const frames = [
+    anmf(512, 100, vp8l(512, 8)),
+    anmf(256, 100, vp8(256, 8), { x: 256, y: 256 }),
+    anmf(2, 100, vp8l(2, 8), { x: 510 }),
+    anmf(2, 100, vp8l(2, 8), { y: 510 }),
+  ];
+  assert.deepEqual(inspectWebP(webp(vp8x(512, 0x02), ...frames)), {
+    width: 512, height: 512, animated: true, durationMs: 400, minFrameMs: 100,
+  });
+});
+
+test('inspectWebP rejects frames that disagree with their image or leave the canvas', () => {
+  const bad = {
+    'image smaller than frame': anmf(512, 100, vp8l(256, 8)),
+    'image larger than frame': anmf(256, 100, vp8l(512, 8)),
+    'image of another height': anmf(256, 100, vp8(256, 8), { height: 128 }),
+    'past the right edge': anmf(256, 100, vp8l(256, 8), { x: 258 }),
+    'past the bottom edge': anmf(256, 100, vp8l(256, 8), { y: 258 }),
+    'larger than the canvas': anmf(514, 100, vp8l(514, 8)),
+  };
+  const good = anmf(512, 100, vp8l(512, 8));
+  for (const [name, frame] of Object.entries(bad)) {
+    assert.equal(inspectWebP(webp(vp8x(512, 0x02), good, frame)), null, name);
+  }
 });
 
 test('inspectPNG requires image data', () => {
