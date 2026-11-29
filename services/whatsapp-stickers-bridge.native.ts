@@ -1,5 +1,6 @@
 import { fetch } from 'expo/fetch';
 import { Directory, File, Paths } from 'expo-file-system';
+import { AppState } from 'react-native';
 
 import {
   isWhatsAppInstalled,
@@ -11,6 +12,7 @@ import { trackEvent } from './analytics';
 import type { BridgeHandlerMap, SendToWebView } from './bridge-dispatcher';
 import {
   StickerPackError,
+  deliverWhenActive,
   downloadPack,
   runAddPack,
   toNativeStickerPack,
@@ -73,6 +75,8 @@ export function getWhatsAppStickerHandlers(send: SendToWebView): BridgeHandlerMa
     }
   }
   return {
-    addWhatsAppStickerPack: async (msg) => send(await runAddPack(msg, deps)),
+    addWhatsAppStickerPack: async (msg) => {
+      deliverWhenActive(await runAddPack(msg, deps), send, AppState);
+    },
   };
 }

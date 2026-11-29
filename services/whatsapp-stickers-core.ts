@@ -536,3 +536,35 @@ export async function runAddPack(
     ...result,
   };
 }
+
+export interface AppStateSource {
+  readonly currentState: string | null | undefined;
+  addEventListener(type: 'change', listener: (state: string) => void): { remove(): void };
+}
+
+const HANDOFF_SETTLE_MS = 1000;
+
+// Injected JS can be dropped while the app is suspended, so hold the result until it is active.
+// iOS open() may settle while the app is still 'active' but about to resign: let that show first.
+// No wait for a full round trip, since side by side with WhatsApp the app may never leave 'active'.
+export function deliverWhenActive(
+  result: StickerPackResult,
+  send: (result: StickerPackResult) => void,
+  appState: AppStateSource,
+): void {
+  const deliver = () => {
+    if (appState.currentState !== 'background' && appState.currentState !== 'inactive') {
+      send(result);
+      return;
+    }
+    let isSent = false;
+    const subscription = appState.addEventListener('change', (state) => {
+      if (state !== 'active' || isSent) return;
+      isSent = true;
+      subscription.remove();
+      send(result);
+    });
+  };
+  if (result.status === 'handedOff') setTimeout(deliver, HANDOFF_SETTLE_MS);
+  else deliver();
+}

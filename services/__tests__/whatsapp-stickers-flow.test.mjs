@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import {
   StickerPackError,
+  deliverWhenActive,
   getStoreLinks,
   runAddPack,
   toNativeStickerPack,
@@ -258,4 +259,92 @@ test('toNativeStickerPack uses generated names and manifest metadata', () => {
       { file: 'sticker-1.webp', emojis: ['😁', '🎉'] },
     ],
   });
+});
+
+function fakeAppState(initial) {
+  const listeners = new Set();
+  return {
+    currentState: initial,
+    listeners,
+    addEventListener(type, listener) {
+      assert.equal(type, 'change');
+      listeners.add(listener);
+      return { remove: () => listeners.delete(listener) };
+    },
+    emit(state) {
+      this.currentState = state;
+      // A copy, so a listener already being notified still gets called after its removal.
+      for (const listener of [...listeners]) listener(state);
+    },
+  };
+}
+
+const HANDED_OFF = { type: 'whatsappStickerPackResult', requestId: 'r', status: 'handedOff' };
+const ADDED = { ...HANDED_OFF, status: 'added' };
+
+for (const state of ['active', 'unknown', null, undefined]) {
+  test(`a result is delivered at once when the app is ${state}`, () => {
+    const app = fakeAppState(state);
+    const sent = [];
+    deliverWhenActive(ADDED, (r) => sent.push(r), app);
+    assert.deepEqual(sent, [ADDED]);
+    assert.equal(app.listeners.size, 0);
+    app.emit('active');
+    assert.equal(sent.length, 1);
+  });
+}
+
+for (const state of ['background', 'inactive']) {
+  test(`a result is held while the app is ${state} and delivered once`, () => {
+    const app = fakeAppState(state);
+    const sent = [];
+    deliverWhenActive(ADDED, (r) => sent.push(r), app);
+    assert.deepEqual(sent, []);
+    const [listener] = app.listeners;
+    app.emit('active');
+    assert.deepEqual(sent, [ADDED]);
+    assert.equal(app.listeners.size, 0);
+    listener('active');
+    app.emit('background');
+    app.emit('active');
+    assert.equal(sent.length, 1);
+  });
+}
+
+test('inactive to background to active delivers once, on active', () => {
+  const app = fakeAppState('inactive');
+  const sent = [];
+  deliverWhenActive(ADDED, (r) => sent.push(r), app);
+  app.emit('background');
+  app.emit('inactive');
+  assert.deepEqual(sent, []);
+  app.emit('active');
+  assert.deepEqual(sent, [ADDED]);
+});
+
+test('handedOff waits out the switch to WhatsApp before looking at the app state', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const app = fakeAppState('active');
+  const sent = [];
+  deliverWhenActive(HANDED_OFF, (r) => sent.push(r), app);
+  app.emit('inactive');
+  app.emit('background');
+  t.mock.timers.tick(1000);
+  assert.deepEqual(sent, []);
+  app.emit('active');
+  assert.deepEqual(sent, [HANDED_OFF]);
+  t.mock.timers.tick(10_000);
+  assert.equal(sent.length, 1);
+});
+
+test('handedOff is still delivered when the app never leaves the foreground', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const app = fakeAppState('active');
+  const sent = [];
+  deliverWhenActive(HANDED_OFF, (r) => sent.push(r), app);
+  t.mock.timers.tick(999);
+  assert.deepEqual(sent, []);
+  t.mock.timers.tick(1);
+  assert.deepEqual(sent, [HANDED_OFF]);
+  assert.equal(app.listeners.size, 0);
 });
