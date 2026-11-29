@@ -194,7 +194,7 @@ class StickerPackStoreTest {
   fun `debris of a killed install is ignored and cleaned by the next one`() {
     store.install(pack(), directoryUri())
     File(packDirectory(), "contents.json.tmp").writeText("{\"identif")
-    File(packDirectory(), "copy.tmp").writeText("half an image")
+    File(packDirectory(), "image.tmp").writeText("half an image")
     File(packDirectory(), "sticker-01-dead.webp").writeText("orphan")
 
     assertVersion1IsReadable()
