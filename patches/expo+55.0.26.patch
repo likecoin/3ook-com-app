@@ -75,3 +75,78 @@ index 02f053e..2ccdb08 100644
          } else {
            break
          }
+diff --git a/node_modules/expo/src/winter/fetch/FetchResponse.ts b/node_modules/expo/src/winter/fetch/FetchResponse.ts
+index 647d803..5a53c64 100644
+--- a/node_modules/expo/src/winter/fetch/FetchResponse.ts
++++ b/node_modules/expo/src/winter/fetch/FetchResponse.ts
+@@ -36,37 +36,55 @@ export class FetchResponse extends ConcreteNativeResponse implements Response {
+             return;
+           }
+           response.addListener('didReceiveResponseData', (data: Uint8Array<ArrayBuffer>) => {
+-            if (!isControllerClosed) {
++            if (isControllerClosed) {
++              return;
++            }
++            try {
+               controller.enqueue(data);
++            } catch {
++              // The stream may have errored without passing through the guards above.
++              isControllerClosed = true;
+             }
+           });
+ 
+           response.addListener('didComplete', () => {
+-            controller.close();
++            if (isControllerClosed) {
++              return;
++            }
+             isControllerClosed = true;
++            controller.close();
+           });
+ 
+           response.addListener('didFailWithError', (error: string) => {
+-            controller.error(new Error(error));
++            if (isControllerClosed) {
++              return;
++            }
+             isControllerClosed = true;
++            controller.error(new Error(error));
+           });
+         },
+         async pull(controller) {
+-          if (response.streamingState === 'none') {
+-            const completedData = await response.startStreaming();
+-            if (completedData != null) {
+-              if (!isControllerClosed) {
+-                controller.enqueue(completedData);
+-                controller.close();
+-                isControllerClosed = true;
++          try {
++            if (response.streamingState === 'none') {
++              const completedData = await response.startStreaming();
++              if (completedData != null) {
++                if (!isControllerClosed) {
++                  isControllerClosed = true;
++                  controller.enqueue(completedData);
++                  controller.close();
++                }
++                response.streamingState = 'completed';
++              } else {
++                response.streamingState = 'started';
+               }
+-              response.streamingState = 'completed';
+-            } else {
+-              response.streamingState = 'started';
++            } else if (response.streamingState === 'completed' && !isControllerClosed) {
++              isControllerClosed = true;
++              controller.close();
+             }
+-          } else if (response.streamingState === 'completed') {
+-            controller.close();
++          } catch (error) {
++            // A rejected pull() errors the stream, so late native events must not touch it.
+             isControllerClosed = true;
++            throw error;
+           }
+         },
+         cancel(reason) {
