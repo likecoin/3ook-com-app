@@ -55,6 +55,38 @@ if (!revenueCatEnv.iosApiKey && !revenueCatEnv.androidApiKey) {
   );
 }
 
+// Android intent filters can't exclude a path, so App Links list every web route
+// except /store, /s, /checkout and /plus/checkout, which stay in the browser as the web AASA excludes them.
+// Add each new top-level web route here, and keep the exclusions in sync with the AASA.
+const APP_LINK_ROUTE_PREFIXES = [
+  '/about',
+  '/account',
+  '/app',
+  '/careers',
+  '/cart',
+  '/contact',
+  '/gift',
+  '/library',
+  '/list',
+  '/local-histories',
+  '/member',
+  '/plus/success',
+  '/pricing',
+  '/reader',
+  '/settings',
+  '/shared',
+  '/shelf',
+  '/stickers',
+];
+// Exact paths, as a /plus prefix would also claim /plus/checkout.
+const APP_LINK_PATHS = ['/', '/en', '/en/', '/plus', '/plus/', '/en/plus', '/en/plus/'];
+const APP_LINK_PATH_PREFIXES = [
+  // Short links that redirect into /library.
+  '/l/',
+  // @nuxtjs/i18n serves English under /en and the default locale unprefixed.
+  ...['', '/en'].flatMap((locale) => APP_LINK_ROUTE_PREFIXES.map((route) => `${locale}${route}`)),
+];
+
 const config: ExpoConfig = {
   name: '3ook.com',
   owner: 'likerland',
@@ -120,10 +152,12 @@ const config: ExpoConfig = {
         action: 'VIEW',
         autoVerify: true,
         data: [
-          {
+          ...APP_LINK_PATHS.map((path) => ({ scheme: 'https', host: '3ook.com', path })),
+          ...APP_LINK_PATH_PREFIXES.map((pathPrefix) => ({
             scheme: 'https',
             host: '3ook.com',
-          },
+            pathPrefix,
+          })),
         ],
         category: ['BROWSABLE', 'DEFAULT'],
       },
