@@ -41,9 +41,12 @@ test('leaves bookstore and checkout pages to the browser', () => {
     '/checkout?app=1',
     '/plus/checkout',
     '/plus/checkout?period=yearly',
+    '/gift',
+    '/gift/plus/claim',
     '/en/store/0x1234abcd',
     '/en/checkout',
     '/en/plus/checkout',
+    '/en/gift/plus/claim',
   ]) {
     assert.equal(isClaimedByApp(`https://3ook.com${path}`), false, path);
   }
@@ -64,7 +67,6 @@ test('opens every other page in the app', () => {
     '/plus',
     '/plus/',
     '/plus/success',
-    '/gift/plus/claim',
     '/settings/connect/return',
     '/shared/claim',
     '/stickers/q-agent',

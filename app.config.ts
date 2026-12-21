@@ -56,7 +56,7 @@ if (!revenueCatEnv.iosApiKey && !revenueCatEnv.androidApiKey) {
 }
 
 // Android intent filters can't exclude a path, so App Links list every web route
-// except /store, /s, /checkout and /plus/checkout, which stay in the browser as the web AASA excludes them.
+// except /store, /s, /checkout, /plus/checkout and /gift, which stay in the browser as the web AASA excludes them.
 // Add each new top-level web route here, and keep the exclusions in sync with the AASA.
 const APP_LINK_ROUTE_PREFIXES = [
   '/about',
@@ -65,7 +65,6 @@ const APP_LINK_ROUTE_PREFIXES = [
   '/careers',
   '/cart',
   '/contact',
-  '/gift',
   '/library',
   '/list',
   '/local-histories',
