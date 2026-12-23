@@ -28,3 +28,13 @@ export function isBookstoreURL(url: string): boolean {
     return false;
   }
 }
+
+// A reload re-requests the page the WebView already shows, so the user is
+// already inside the bookstore: handing it off would eject them to the browser
+// on pull-to-refresh. iOS only; Android never reports a reload here.
+export function shouldHandOffBookstoreNavigation(
+  url: string,
+  navigationType: string
+): boolean {
+  return navigationType !== 'reload' && isBookstoreURL(url);
+}

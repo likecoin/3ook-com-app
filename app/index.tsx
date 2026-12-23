@@ -15,7 +15,10 @@ import { useDeepLinkRouting } from '../hooks/useDeepLinkRouting';
 import { useWebViewRecovery } from '../hooks/useWebViewRecovery';
 import { trackEvent } from '../services/analytics';
 import { isAppBoundHost } from '../services/app-bound-domains';
-import { isBookstoreURL, isExternalBrowserHost } from '../services/external-hosts';
+import {
+  isExternalBrowserHost,
+  shouldHandOffBookstoreNavigation,
+} from '../services/external-hosts';
 import {
   getAudioHandlers,
   registerEventListeners,
@@ -332,7 +335,7 @@ export default function App() {
         if (
           isAppBoundHost(parsed.hostname) &&
           !isExternalBrowserHost(parsed.hostname) &&
-          !isBookstoreURL(request.url)
+          !shouldHandOffBookstoreNavigation(request.url, request.navigationType)
         )
           return true;
         trackEvent('external_url_opened', { host: parsed.hostname });
